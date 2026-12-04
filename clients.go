@@ -54,6 +54,15 @@ func (cl *Clients) Add(val *Client) {
 	cl.internal[val.ID] = val
 }
 
+// Replace atomically stores val in the clients map and returns any existing client with the same id.
+func (cl *Clients) Replace(val *Client) (*Client, bool) {
+	cl.Lock()
+	defer cl.Unlock()
+	existing, ok := cl.internal[val.ID]
+	cl.internal[val.ID] = val
+	return existing, ok
+}
+
 // GetAll returns all the clients.
 func (cl *Clients) GetAll() map[string]*Client {
 	cl.RLock()
@@ -86,6 +95,17 @@ func (cl *Clients) Delete(id string) {
 	cl.Lock()
 	defer cl.Unlock()
 	delete(cl.internal, id)
+}
+
+// DeleteIf removes a client from the internal map only if it matches target.
+func (cl *Clients) DeleteIf(id string, target *Client) bool {
+	cl.Lock()
+	defer cl.Unlock()
+	if existing, ok := cl.internal[id]; ok && existing == target {
+		delete(cl.internal, id)
+		return true
+	}
+	return false
 }
 
 // GetByListener returns clients matching a listener id.

@@ -3931,3 +3931,93 @@ func TestMinimum(t *testing.T) {
 	require.EqualValues(t, -1, minimum(-1, 20))
 	require.EqualValues(t, -2, minimum(-1, -2))
 }
+
+func TestTakeoverCleanSessionDoesNotEvictReplacement(t *testing.T) {
+	s := newServerWithInlineClient()
+	defer s.Close()
+
+	const clientID = "takeover-483"
+	const topic = "test/takeover/483"
+	const rounds = 20
+
+	connectClient := func() (net.Conn, <-chan error) {
+		clientConn, serverConn := net.Pipe()
+		require.NoError(t, clientConn.SetDeadline(time.Now().Add(3*time.Second)))
+		done := make(chan error, 1)
+		go func() { done <- s.EstablishConnection("mock", serverConn) }()
+
+		pk := packets.Packet{
+			FixedHeader:     packets.FixedHeader{Type: packets.Connect},
+			ProtocolVersion: 5,
+			Connect: packets.ConnectParams{
+				ProtocolName:     []byte("MQTT"),
+				ClientIdentifier: clientID,
+				Keepalive:        10,
+				Clean:            true,
+			},
+		}
+		var buf bytes.Buffer
+		require.NoError(t, pk.ConnectEncode(&buf))
+		_, err := clientConn.Write(buf.Bytes())
+		require.NoError(t, err)
+
+		ack := make([]byte, 32)
+		n, err := clientConn.Read(ack)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, n, 4)
+		require.Equal(t, byte(packets.Connack), ack[0]>>4)
+		return clientConn, done
+	}
+
+	conn, done := connectClient()
+	priorDone := make([]<-chan error, 0, rounds)
+
+	for i := 0; i < rounds; i++ {
+		prevConn := conn
+		priorDone = append(priorDone, done)
+		go func(c net.Conn) {
+			_, _ = io.Copy(io.Discard, c)
+		}(prevConn)
+
+		conn, done = connectClient()
+		_ = prevConn.Close()
+	}
+
+	for _, ch := range priorDone {
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for superseded client to disconnect")
+		}
+	}
+
+	got, ok := s.Clients.Get(clientID)
+	require.True(t, ok, "surviving client must remain registered after rapid clean takeovers")
+	require.False(t, got.IsTakenOver())
+
+	sub := packets.Packet{
+		FixedHeader:     packets.FixedHeader{Type: packets.Subscribe, Qos: 1},
+		ProtocolVersion: 5,
+		PacketID:        1,
+		Filters:         packets.Subscriptions{{Filter: topic, Qos: 1}},
+	}
+	var subBuf bytes.Buffer
+	require.NoError(t, sub.SubscribeEncode(&subBuf))
+	_, err := conn.Write(subBuf.Bytes())
+	require.NoError(t, err)
+	suback := make([]byte, 32)
+	_, err = conn.Read(suback)
+	require.NoError(t, err)
+	require.Equal(t, byte(packets.Suback), suback[0]>>4)
+
+	require.NoError(t, s.Publish(topic, []byte("alive"), false, 1))
+	pub := make([]byte, 64)
+	n, err := conn.Read(pub)
+	require.NoError(t, err)
+	require.True(t, bytes.Contains(pub[:n], []byte("alive")))
+
+	_, err = conn.Write([]byte{packets.Disconnect << 4, 0})
+	require.NoError(t, err)
+	require.NoError(t, <-done)
+	_ = conn.Close()
+}

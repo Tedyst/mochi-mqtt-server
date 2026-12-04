@@ -118,6 +118,29 @@ func TestClientsDelete(t *testing.T) {
 	require.Nil(t, cl.internal["t1"])
 }
 
+func TestClientsReplaceAndDeleteIf(t *testing.T) {
+	cl := NewClients()
+	c1 := &Client{ID: "t1"}
+	c2 := &Client{ID: "t1"}
+
+	prev, ok := cl.Replace(c1)
+	require.False(t, ok)
+	require.Nil(t, prev)
+
+	prev, ok = cl.Replace(c2)
+	require.True(t, ok)
+	require.Same(t, c1, prev)
+
+	require.False(t, cl.DeleteIf("t1", c1))
+	got, ok := cl.Get("t1")
+	require.True(t, ok)
+	require.Same(t, c2, got)
+
+	require.True(t, cl.DeleteIf("t1", c2))
+	_, ok = cl.Get("t1")
+	require.False(t, ok)
+}
+
 func TestClientsGetByListener(t *testing.T) {
 	cl := NewClients()
 	cl.Add(&Client{ID: "t1", State: ClientState{open: context.Background()}, Net: ClientConnection{Listener: "tcp1"}})
