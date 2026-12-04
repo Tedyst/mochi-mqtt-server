@@ -5,8 +5,10 @@
 package mqtt
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mochi-mqtt/server/v2/packets"
 	"github.com/stretchr/testify/require"
@@ -196,4 +198,52 @@ func TestNextImmediate(t *testing.T) {
 
 	_, ok = cl.State.Inflight.NextImmediate()
 	require.False(t, ok)
+}
+
+func TestInflightNextImmediateConcurrentMutationNoDeadlock(t *testing.T) {
+	inf := NewInflights()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for id := uint16(1); ; id++ {
+			select {
+			case <-stop:
+				return
+			default:
+				if id == 0 {
+					id = 1
+				}
+				inf.Set(packets.Packet{PacketID: id, Created: int64(id), Expiry: -1})
+				inf.Delete(id)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _ = inf.NextImmediate()
+			}
+		}
+	}()
+
+	time.Sleep(150 * time.Millisecond)
+	close(stop)
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Inflight.NextImmediate deadlocked under concurrent Set/Delete")
+	}
 }

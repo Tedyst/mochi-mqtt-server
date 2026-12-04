@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -152,6 +153,52 @@ func TestClientsGetByListener(t *testing.T) {
 	require.NotEmpty(t, clients)
 	require.Equal(t, 1, len(clients))
 	require.Equal(t, "tcp1", clients[0].Net.Listener)
+}
+
+func TestClientsGetByListenerConcurrentMutationNoDeadlock(t *testing.T) {
+	cl := NewClients()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		c := &Client{ID: "churn", State: ClientState{open: context.Background()}, Net: ClientConnection{Listener: "tcp1"}}
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				cl.Add(c)
+				cl.Delete(c.ID)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = cl.GetByListener("tcp1")
+			}
+		}
+	}()
+
+	time.Sleep(150 * time.Millisecond)
+	close(stop)
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Clients.GetByListener deadlocked under concurrent Add/Delete")
+	}
 }
 
 func TestNewClient(t *testing.T) {
