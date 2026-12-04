@@ -4021,3 +4021,73 @@ func TestTakeoverCleanSessionDoesNotEvictReplacement(t *testing.T) {
 	require.NoError(t, <-done)
 	_ = conn.Close()
 }
+
+func TestConcurrentEstablishConnectionRacingClose(t *testing.T) {
+	for round := 0; round < 10; round++ {
+		s := newServer()
+		require.NoError(t, s.Serve())
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < 12; i++ {
+			id := "racer-" + strconv.Itoa(round) + "-" + strconv.Itoa(i)
+			sendConnect := i%2 == 0
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				clientConn, serverConn := net.Pipe()
+				defer clientConn.Close()
+				defer serverConn.Close()
+				_ = clientConn.SetDeadline(time.Now().Add(2 * time.Second))
+				_ = serverConn.SetDeadline(time.Now().Add(2 * time.Second))
+
+				<-start
+				if sendConnect {
+					go func() {
+						pk := packets.Packet{
+							FixedHeader:     packets.FixedHeader{Type: packets.Connect},
+							ProtocolVersion: 5,
+							Connect: packets.ConnectParams{
+								ProtocolName:     []byte("MQTT"),
+								ClientIdentifier: id,
+								Keepalive:        10,
+								Clean:            true,
+							},
+						}
+						var buf bytes.Buffer
+						if pk.ConnectEncode(&buf) == nil {
+							_, _ = clientConn.Write(buf.Bytes())
+							_, _ = io.Copy(io.Discard, clientConn)
+						}
+					}()
+				}
+				_ = s.EstablishConnection("mock", serverConn)
+			}()
+		}
+
+		closeDone := make(chan error, 1)
+		go func() {
+			<-start
+			closeDone <- s.Close()
+		}()
+
+		close(start)
+
+		allDone := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(allDone)
+		}()
+		select {
+		case <-allDone:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("round %d: EstablishConnection racers did not finish", round)
+		}
+		select {
+		case err := <-closeDone:
+			require.NoError(t, err)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("round %d: Close did not finish", round)
+		}
+	}
+}

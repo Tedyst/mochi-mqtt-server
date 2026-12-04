@@ -42,7 +42,32 @@ type Listener interface {
 type Listeners struct {
 	ClientsWg sync.WaitGroup      // a waitgroup that waits for all clients in all listeners to finish.
 	internal  map[string]Listener // a map of active listeners.
+	closed    bool
+	clientsMu sync.Mutex
 	sync.RWMutex
+}
+
+// AddClient atomically tracks a newly admitted client unless listener shutdown has begun.
+func (l *Listeners) AddClient() bool {
+	l.clientsMu.Lock()
+	defer l.clientsMu.Unlock()
+	if l.closed {
+		return false
+	}
+	l.ClientsWg.Add(1)
+	return true
+}
+
+// DoneClient marks a previously admitted client as finished.
+func (l *Listeners) DoneClient() {
+	l.ClientsWg.Done()
+}
+
+// MarkClosed stops future AddClient admissions before Wait begins.
+func (l *Listeners) MarkClosed() {
+	l.clientsMu.Lock()
+	l.closed = true
+	l.clientsMu.Unlock()
 }
 
 // New returns a new instance of Listeners.
@@ -117,8 +142,10 @@ func (l *Listeners) Close(id string, closer CloseFn) {
 	}
 }
 
-// CloseAll iterates and closes all registered listeners.
-func (l *Listeners) CloseAll(closer CloseFn) {
+// CloseListeners marks listeners closed and stops all registered listeners without waiting for active clients.
+func (l *Listeners) CloseListeners(closer CloseFn) {
+	l.MarkClosed()
+
 	l.RLock()
 	i := 0
 	ids := make([]string, len(l.internal))
@@ -131,5 +158,10 @@ func (l *Listeners) CloseAll(closer CloseFn) {
 	for _, id := range ids {
 		l.Close(id, closer)
 	}
+}
+
+// CloseAll iterates and closes all registered listeners and waits for active clients to finish.
+func (l *Listeners) CloseAll(closer CloseFn) {
+	l.CloseListeners(closer)
 	l.ClientsWg.Wait()
 }

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -134,16 +135,19 @@ type Options struct {
 // Server is an MQTT broker server. It should be created with server.New()
 // in order to ensure all the internal fields are correctly populated.
 type Server struct {
-	Options      *Options             // configurable server options
-	Listeners    *listeners.Listeners // listeners are network interfaces which listen for new connections
-	Clients      *Clients             // clients known to the broker
-	Topics       *TopicsIndex         // an index of topic filter subscriptions and retained messages
-	Info         *system.Info         // values about the server commonly known as $SYS topics
-	loop         *loop                // loop contains tickers for the system event loop
-	done         chan bool            // indicate that the server is ending
-	Log          *slog.Logger         // minimal no-alloc logger
-	hooks        *Hooks               // hooks contains hooks for extra functionality such as auth and persistent storage
-	inlineClient *Client              // inlineClient is a special client used for inline subscriptions and inline Publish
+	Options       *Options             // configurable server options
+	Listeners     *listeners.Listeners // listeners are network interfaces which listen for new connections
+	Clients       *Clients             // clients known to the broker
+	Topics        *TopicsIndex         // an index of topic filter subscriptions and retained messages
+	Info          *system.Info         // values about the server commonly known as $SYS topics
+	loop          *loop                // loop contains tickers for the system event loop
+	done          chan bool            // indicate that the server is ending
+	Log           *slog.Logger         // minimal no-alloc logger
+	hooks         *Hooks               // hooks contains hooks for extra functionality such as auth and persistent storage
+	inlineClient  *Client              // inlineClient is a special client used for inline subscriptions and inline Publish
+	closeMu       sync.Mutex
+	closed        bool
+	activeClients map[*Client]struct{}
 }
 
 // loop contains interval tickers for the system events loop.
@@ -174,10 +178,11 @@ func New(opts *Options) *Server {
 	opts.ensureDefaults()
 
 	s := &Server{
-		done:      make(chan bool),
-		Clients:   NewClients(),
-		Topics:    NewTopicsIndex(),
-		Listeners: listeners.New(),
+		done:          make(chan bool),
+		Clients:       NewClients(),
+		Topics:        NewTopicsIndex(),
+		Listeners:     listeners.New(),
+		activeClients: make(map[*Client]struct{}),
 		loop: &loop{
 			sysTopics:      time.NewTicker(time.Second * time.Duration(opts.SysTopicResendInterval)),
 			clientExpiry:   time.NewTicker(time.Second),
@@ -404,8 +409,23 @@ func (s *Server) EstablishConnection(listener string, c net.Conn) error {
 // attachClient validates an incoming client connection and if viable, attaches the client
 // to the server, performs session housekeeping, and reads incoming packets.
 func (s *Server) attachClient(cl *Client, listener string) error {
-	defer s.Listeners.ClientsWg.Done()
-	s.Listeners.ClientsWg.Add(1)
+	s.closeMu.Lock()
+	if s.closed || !s.Listeners.AddClient() {
+		s.closeMu.Unlock()
+		cl.Stop(packets.ErrServerShuttingDown)
+		return packets.ErrServerShuttingDown
+	}
+	if s.activeClients == nil {
+		s.activeClients = make(map[*Client]struct{})
+	}
+	s.activeClients[cl] = struct{}{}
+	s.closeMu.Unlock()
+	defer func() {
+		s.closeMu.Lock()
+		delete(s.activeClients, cl)
+		s.closeMu.Unlock()
+		s.Listeners.DoneClient()
+	}()
 
 	go cl.WriteLoop()
 	defer cl.Stop(nil)
@@ -1504,9 +1524,28 @@ func (s *Server) publishSysTopics() {
 
 // Close attempts to gracefully shut down the server, all listeners, clients, and stores.
 func (s *Server) Close() error {
+	s.closeMu.Lock()
+	if s.closed {
+		s.closeMu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.Listeners.MarkClosed()
+	active := make([]*Client, 0, len(s.activeClients))
+	for cl := range s.activeClients {
+		active = append(active, cl)
+	}
+	s.closeMu.Unlock()
+
 	close(s.done)
 	s.Log.Info("gracefully stopping server")
-	s.Listeners.CloseAll(s.closeListenerClients)
+	s.Listeners.CloseListeners(s.closeListenerClients)
+	for _, cl := range active {
+		if !cl.Closed() {
+			cl.Stop(packets.ErrServerShuttingDown)
+		}
+	}
+	s.Listeners.ClientsWg.Wait()
 	s.hooks.OnStopped()
 	s.hooks.Stop()
 

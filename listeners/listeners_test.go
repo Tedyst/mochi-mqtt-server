@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"log"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -179,4 +180,41 @@ func TestCloseAllListeners(t *testing.T) {
 	require.True(t, closed["t1"])
 	require.True(t, closed["t2"])
 	require.True(t, closed["t3"])
+}
+
+func TestListenersAddClientRacingCloseAll(t *testing.T) {
+	for round := 0; round < 10; round++ {
+		l := New()
+		l.Add(NewMockListener("t1", testAddr))
+
+		start := make(chan struct{})
+		var racers sync.WaitGroup
+		for i := 0; i < 16; i++ {
+			racers.Add(1)
+			go func() {
+				defer racers.Done()
+				<-start
+				if l.AddClient() {
+					defer l.DoneClient()
+					time.Sleep(time.Millisecond)
+				}
+			}()
+		}
+
+		done := make(chan struct{})
+		go func() {
+			<-start
+			l.CloseAll(func(string) {})
+			close(done)
+		}()
+
+		close(start)
+		racers.Wait()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("round %d: CloseAll did not return", round)
+		}
+		require.False(t, l.AddClient())
+	}
 }
