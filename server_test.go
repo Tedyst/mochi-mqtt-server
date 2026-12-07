@@ -4091,3 +4091,60 @@ func TestConcurrentEstablishConnectionRacingClose(t *testing.T) {
 		}
 	}
 }
+
+func TestPublishDroppedRollbackDecrementsInflightInfo(t *testing.T) {
+	caps := NewDefaultServerCapabilities()
+	caps.MaximumInflight = 10
+	caps.MaximumClientWritesPending = 1
+	s := New(&Options{Capabilities: caps, Logger: logger})
+	require.NoError(t, s.AddHook(new(AllowHook), nil))
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	// Do not start cl.WriteLoop so the pending outbound channel fills deterministically.
+	cl := s.NewClient(serverConn, "mock", "drop-sub", false)
+	defer cl.Stop(nil)
+
+	sub := packets.Subscription{Filter: "drop/topic", Qos: 1}
+
+	// Fill the single outbound slot with a QoS 0 packet (no inflight entry).
+	pk0 := packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 0},
+		TopicName:   "drop/topic",
+		Payload:     []byte("fill"),
+	}
+	_, err := s.publishToClient(cl, sub, pk0)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), atomic.LoadInt64(&s.Info.Inflight))
+
+	// A QoS 1 publish must hit ErrPendingClientWritesExceeded and roll back s.Info.Inflight to 0.
+	pk1 := packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+		TopicName:   "drop/topic",
+		Payload:     []byte("dropped-qos1"),
+	}
+	_, err = s.publishToClient(cl, sub, pk1)
+	require.ErrorIs(t, err, packets.ErrPendingClientWritesExceeded)
+	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.MessagesDropped))
+	require.Equal(t, 0, cl.State.Inflight.Len())
+	require.Equal(t, int64(0), atomic.LoadInt64(&s.Info.Inflight))
+
+	// Drain the QoS 0 packet, enqueue one QoS 1 packet, drop a second QoS 1 packet,
+	// and verify ClearInflights brings s.Info.Inflight back to 0.
+	<-cl.State.outbound
+	_, err = s.publishToClient(cl, sub, pk1)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Inflight))
+
+	_, err = s.publishToClient(cl, sub, pk1)
+	require.ErrorIs(t, err, packets.ErrPendingClientWritesExceeded)
+	require.Equal(t, int64(2), atomic.LoadInt64(&s.Info.MessagesDropped))
+	require.Equal(t, 1, cl.State.Inflight.Len())
+	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Inflight))
+
+	cl.ClearInflights()
+	require.Equal(t, 0, cl.State.Inflight.Len())
+	require.Equal(t, int64(0), atomic.LoadInt64(&s.Info.Inflight))
+}
